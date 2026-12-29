@@ -1,0 +1,61 @@
+// TaskMorph configuration. Click Apply in TaskMorph Config to reload this file.
+// Comments (// and /* */) and trailing commas are allowed.
+// Sizes are in device-independent pixels, so they scale with each monitor's DPI.
+{
+  // Ask Windows for elevation at shell startup.
+  "run_admin": false,
+  // Settings interface: system, ru-RU, en-US.
+  "language": "system",
+
+  // "content_fit": the bar shrinks to its icons, tray and clock, and resizes as they change.
+  // "full_width":  the bar keeps its full width, minus the side margins.
+  "mode": "content_fit",
+
+  // Used when mode is "content_fit".
+  "content_fit": {
+    // "compact": app icons and system tray sit together in one bar.
+    // "split":   icons and tray stay where Windows puts them, each in its own bar.
+    "layout": "split",
+    // Space between the content and the ends of the bar (0-64).
+    "padding": 8,
+    "gap": 12
+  },
+
+  // Space around the bar.
+  "margins": {
+    // Gap to the screen edge the taskbar is on (0-200).
+    "bottom": 8,
+    // Smallest gaps to the left and right screen borders (0-1000). "sides" sets both.
+    "left": 12,
+    "right": 12,
+    // Gap between the bar and maximized windows (0-200).
+    "top": 6
+  },
+
+  // Corner radius (0-64). Values above half the bar height give a full pill shape.
+  "corner_radius": 14,
+
+  // Trims the bar height at the top and bottom (0-8).
+  "vertical_trim": 2,
+
+  // Keep maximized windows clear of the floating bar.
+  "reserve_work_area": true,
+
+  "background": {
+    // "auto":    acrylic when Windows transparency effects are on, otherwise solid.
+    // "acrylic", "solid", or "none".
+    "style": "auto",
+    // "auto" (follows dark/light mode and the accent setting), "accent", or "#RRGGBB".
+    "color": "auto",
+    // 0.0-1.0, or "auto".
+    "opacity": "auto"
+  },
+
+  // Antialiased outline around the bar.
+  "border": {
+    // Thickness (0-8). 0 removes it.
+    "width": 1,
+    // "auto", "accent", "#RRGGBB" or "#RRGGBBAA".
+    "color": "auto"
+  }
+}

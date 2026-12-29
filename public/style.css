@@ -1,0 +1,76 @@
+* { box-sizing: border-box }
+body { margin: auto; width: min(94%, 1024px); font: 16px/1.55 "Segoe UI", sans-serif; color: #17213a }
+header, nav, .brand, .bar, .bar div { display: flex; align-items: center }
+header, .bar { justify-content: space-between }
+header { padding: 24px 0; border-bottom: 1px solid #e2e7ef }
+nav { gap: 20px; font-size: 14px }
+a { color: #204edb; text-underline-offset: 4px }
+header a { text-decoration: none }
+header a:hover { text-decoration: underline }
+.brand { gap: 9px; font-weight: 700; color: inherit; font-size: 19px }
+main { padding: 38px 0 }
+h1 { margin: 0; font-size: clamp(26px, 4vw, 40px); line-height: 1.15; letter-spacing: -.035em }
+.version { color: #53617a; margin: 8px 0 24px }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0 }
+legend, input { position: absolute; clip-path: inset(50%) }
+label { display: inline-flex; align-items: center; cursor: pointer; border-radius: 8px; padding: 7px 13px; font-size: 14px }
+input[type=radio]:checked + label { background: #e6edff; color: #1745bc }
+input:focus-visible + label { outline: 2px solid #204edb; outline-offset: 2px }
+label[for=dark] { float: right; gap: 8px }
+label[for=dark]::before {
+  content: ""; width: 34px; height: 20px; border-radius: 12px;
+  background: radial-gradient(circle at 10px 10px, white 6px, transparent 7px), #727b8c;
+}
+#dark:checked + label::before {
+  background: radial-gradient(circle at 24px 10px, white 6px, transparent 7px), #204edb;
+}
+.desktop {
+  --panel: #fffcf8f5;
+  margin-top: 15px;
+  padding: clamp(52px, 9vw, 110px) 2% 12px;
+  border-radius: 14px;
+  color: #202020;
+  background: linear-gradient(125deg,#b7d4ee,#829ec8 46%,#4a6799);
+}
+#dark:checked ~ .desktop { --panel: #211f23f5; color: #fafafa; background: linear-gradient(125deg,#334969,#162542) }
+.bar { margin: auto; width: fit-content; font-size: 12px; border-radius: 14px }
+.bar, .bar div { display: flex; align-items: center; justify-content: space-between }
+.bar, #split:checked ~ .desktop .bar div { background: var(--panel); box-shadow: 0 3px 12px #11192f26, inset 0 0 0 1px #8080803d }
+.bar div { height: 44px; border-radius: inherit }
+.widget { width: 48px; justify-content: center !important }
+.bar .apps { padding: 0 12px; gap: 20px }
+.apps > * { width: 24px; display: grid; place-items: center; position: relative }
+.apps span::after { content: ""; position: absolute; bottom: -7px; height: 3px; width: 6px; border-radius: 3px; background: #888 }
+.apps .active::after { width: 16px; background: #1485ec }
+.bar svg { width: 24px; height: 24px }
+.bar .tray { width: 240px; justify-content: space-around }
+.tray svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-linejoin: round; stroke-linecap: round; stroke-width: 1.2 }
+time { line-height: 1.35; text-align: center }
+#split:checked ~ .desktop .bar { width: 100%; background: transparent; box-shadow: none }
+#full:checked ~ .desktop .bar { width: 100% }
+section { max-width: 680px; margin: 36px auto }
+@media (max-width: 760px) {
+  .bar .apps { gap: 14px }
+
+  .bar .tray { width: 188px }
+}
+@media (max-width: 530px) {
+  nav { gap: 10px }
+  .brand { font-size: 16px }
+  label { padding: 6px 8px; font-size: 13px }
+  label[for=dark] { float: none; display: flex; padding-top: 14px; width: fit-content }
+  .tray span { display: none }
+  .bar .apps { padding: 0 5px; gap: 10px }
+  .apps > * { width: 18px }
+  .widget { width: 32px }
+  .bar svg { width: 18px; height: 18px }
+  .bar .tray { width: 135px; font-size: 10px }
+  .tray svg { width: 13px; height: 13px }
+  .bar div { height: 38px }
+}
+h2 { font-size: 24px; margin: 34px 0 12px }
+ol { padding-left: 24px }
+li { padding: 5px }
+li::marker { color: #204edb; font-weight: bold }
+pre, code { font: 14px/1.6 Consolas, monospace; background: #f0f4fb; border-radius: 6px; padding: 2px 4px }
+pre { padding: 14px; overflow-x: auto }
