@@ -1,4 +1,5 @@
 pub mod config;
+pub mod i18n;
 pub mod dwm;
 use windows_core::{PCWSTR, w};
 pub const HOST_CLASS: PCWSTR = w!("Windows.UI.Composition.DesktopWindowContentBridge");

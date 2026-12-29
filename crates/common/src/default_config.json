@@ -4,7 +4,7 @@
 {
   // Ask Windows for elevation at shell startup.
   "run_admin": false,
-  // Settings interface: system, ru-RU, en-US.
+  // Interface language for Config and Shell: system, ru-RU, en-US.
   "language": "system",
 
   // "content_fit": the bar shrinks to its icons, tray and clock, and resizes as they change.

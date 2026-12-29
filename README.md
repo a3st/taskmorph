@@ -1,10 +1,10 @@
-<p align="center"><img src="public/mark.svg" alt="TaskMorph" width="72"></p>
+<p align="center"><img src="docs/mark.svg" alt="TaskMorph" width="72"></p>
 
 <h1 align="center">TaskMorph</h1>
 
 <p align="center">
   A customizable taskbar for Windows 11<br>
-  <strong>0.9.0 · Windows 11 x64 · Rust</strong>
+  <strong>0.9.1 · Windows 11 x64 · Rust</strong>
 </p>
 
 <p align="center">
@@ -42,7 +42,13 @@ Open PowerShell in that folder and run each command separately.
 .\taskmorph-shell.exe --exit
 ```
 
+## Pinning apps
+
+Right-click an app to pin or unpin it. When Windows provides a taskbar command, it updates the Windows taskbar. **Pin to TaskMorph** stores a local shortcut in `%LOCALAPPDATA%\TaskMorph\TaskBar`. **Unpin from TaskMorph** removes the local pin or hides the imported shortcut in TaskMorph. A running window remains visible until it closes.
+
 ## Settings
+
+The language setting applies to Config and Shell. Select **System**, **Русский** or **English** and click **Apply** to update the running taskbar.
 
 Click **Apply** to save `config.json` next to the executables and refresh the panels on all monitors. If Shell is closed, it loads the settings at next launch. Closing the editor discards unsaved edits.
 
@@ -61,5 +67,3 @@ cargo build --workspace --release --locked
 ```
 
 All three executables are built in `target/release/`.
-
-[Shell + Guard](crates/shell/) · [Settings](crates/config/) · [Shared types and configuration](crates/common/) · [GitLab Pages](public/index.html)

@@ -1,6 +1,5 @@
 //! TaskMorph notification island. Explorer is never shown to build the grid.
 use super::*;
-use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::UI::Controls::{
     TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
@@ -174,13 +173,9 @@ impl Grid {
                 paint::label(
                     mem,
                     area,
-                    if GetUserDefaultUILanguage() == 0x419 {
-                        "Нет скрытых значков"
-                    } else {
-                        "No hidden icons"
-                    },
+                    tr(k::NO_ICONS),
                     self.unit * 3 / 10,
-                    w!("Segoe UI"),
+                    paint::TEXT_FACE,
                 );
             }
             for (n, item) in self
@@ -249,7 +244,7 @@ fn pick(hwnd: HWND, index: usize, right: bool) {
             // Keep the initiating window alive while the client requests focus.
             // WM_ACTIVATE closes it earlier if the client switches immediately.
             if SetTimer(Some(hwnd), DISMISS_AFTER_CLICK, 320, None) == 0 {
-                let _ = DestroyWindow(hwnd);
+                dismiss(hwnd);
             }
         }
     }
@@ -257,9 +252,16 @@ fn pick(hwnd: HWND, index: usize, right: bool) {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(result) = popup::closing(hwnd, msg, wp, lp) {
+            return result;
+        }
+        if msg == WM_CLOSE {
+            dismiss(hwnd);
+            return LRESULT(0);
+        }
         match msg {
             WM_TIMER if wp.0 == DISMISS_AFTER_CLICK => {
-                let _ = DestroyWindow(hwnd);
+                dismiss(hwnd);
             }
             WM_TIMER if wp.0 == ACTIVATE as usize => {
                 // A native menu captures clicks even outside its visible bounds.
@@ -294,7 +296,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         && GetWindowRect(hwnd, &mut area).is_ok()
                         && !PtInRect(&area, cursor).as_bool())
                 {
-                    let _ = DestroyWindow(hwnd);
+                    dismiss(hwnd);
                 }
             }
             WM_ACTIVATE if wp.0 & 0xffff == 0 => {
@@ -324,7 +326,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }),
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
-                let _ = DestroyWindow(hwnd);
+                dismiss(hwnd);
             }
             WM_KEYDOWN => {
                 let mut selected = None;
@@ -545,16 +547,30 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
+fn dismiss(hwnd: HWND) {
+    if POPUP.with_borrow(|s| s.as_ref().is_some_and(|(owner, _)| *owner == hwnd)) {
+        close();
+    }
+}
+
 pub fn close() {
-    if let Some(hwnd) = POPUP.with_borrow(|s| s.as_ref().map(|p| p.0)) {
-        let _ = unsafe { DestroyWindow(hwnd) };
+    if let Some((hwnd, state)) = POPUP.take() {
+        notifications::positions(std::iter::empty());
+        unsafe {
+            let _ = KillTimer(Some(hwnd), DISMISS_AFTER_CLICK);
+            let _ = KillTimer(Some(hwnd), ACTIVATE as usize);
+            if !state.tooltip.is_invalid() {
+                let _ = DestroyWindow(state.tooltip);
+            }
+        }
+        popup::close(hwnd, state.slide);
     }
 }
 
 pub fn open(panel: HWND) {
     unsafe {
-        if let Some(hwnd) = POPUP.with_borrow(|s| s.as_ref().map(|p| p.0)) {
-            let _ = DestroyWindow(hwnd);
+        if POPUP.with_borrow(Option::is_some) {
+            close();
             return;
         }
         let entries = notifications::snapshot();

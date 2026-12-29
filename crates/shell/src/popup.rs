@@ -3,10 +3,21 @@
 use super::*;
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 
 pub const FRAME: u32 = WM_APP + 0x511;
-const OPEN_MS: f32 = 255.;
+const OPEN_MS: f32 = 190.;
+const CLOSE_MS: f32 = 145.;
+
+fn reverse(initial: f32, elapsed: Duration) -> f32 {
+    (initial - elapsed.as_secs_f32() * 1000. / CLOSE_MS).max(0.)
+}
+
+fn ease(t: f32) -> f32 {
+    let v = t.clamp(0., 1.);
+    v * v * (3. - 2. * v)
+}
 
 // Wait for composition outside the UI thread. Only request the next frame
 // after submitting the previous one, so delayed paints cannot build a queue.
@@ -21,7 +32,7 @@ fn clock(hwnd: HWND) -> Option<Sender<()>> {
                 let synced = unsafe { DwmFlush() }.is_ok();
                 // Remote sessions can return immediately with no composition.
                 if !synced || at.elapsed() < Duration::from_millis(1) {
-                    std::thread::sleep(Duration::from_millis(15));
+                    std::thread::sleep(Duration::from_millis(8));
                 }
                 if unsafe { PostMessageW(Some(HWND(dest as _)), FRAME, WPARAM(0), LPARAM(0)) }
                     .is_err()
@@ -39,7 +50,6 @@ struct Card {
     bitmap: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u32,
-    image: Vec<u32>,
 }
 
 impl Card {
@@ -72,7 +82,6 @@ impl Card {
                 bitmap,
                 old,
                 bits: bits.cast(),
-                image: vec![0; (width * height) as usize],
             })
         }
     }
@@ -96,6 +105,9 @@ pub struct Slide {
     height: i32,
     radius: i32,
     start: Cell<Option<Instant>>,
+    closing: Cell<Option<(Instant, f32)>>,
+    progress: Cell<f32>,
+    motion: bool,
     clock: RefCell<Option<Sender<()>>>,
     card: RefCell<Option<Card>>,
 }
@@ -133,18 +145,40 @@ impl Slide {
                 height,
                 radius,
                 start: Cell::new(None),
+                closing: Cell::new(None),
+                motion: motion.as_bool(),
+                progress: Cell::new(0.),
                 clock: RefCell::new(if motion.as_bool() { clock(hwnd) } else { None }),
                 card: RefCell::new(None),
             }
         }
     }
 
-    fn frame(&self, elapsed: Duration) -> (i32, i32) {
-        let t = (elapsed.as_secs_f32() * 1000. / OPEN_MS).min(1.);
+    fn frame(&self, progress: f32) -> (i32, i32) {
         let travel = (self.reveal - self.top - 1).max(0);
-        // Smoothstep gives both ends zero velocity, even for tall menus.
-        let y = self.top + (travel as f32 * (1. - t) * (1. - t) * (1. + 2. * t)).round() as i32;
+        let y = self.top + (travel as f32 * (1. - ease(progress))).round() as i32;
         (y, (self.reveal - y).clamp(0, self.height))
+    }
+
+    /// Reverse from the last submitted frame if dismissed during entry.
+    fn dismiss(&self, hwnd: HWND) -> bool {
+        if !self.motion || self.progress.get() <= 0. || self.card.borrow().is_none() {
+            return false;
+        }
+        self.closing
+            .set(Some((Instant::now(), self.progress.get())));
+        if self.clock.borrow().is_some() {
+            return true;
+        }
+        *self.clock.borrow_mut() = clock(hwnd);
+        self.request()
+    }
+
+    fn request(&self) -> bool {
+        self.clock
+            .borrow()
+            .as_ref()
+            .is_some_and(|tx| tx.send(()).is_ok())
     }
 
     pub fn paint(&self, hwnd: HWND, draw: impl FnOnce(HDC)) {
@@ -160,10 +194,11 @@ impl Slide {
                 draw(card.mem);
                 let _ = RestoreDC(card.mem, saved);
                 let _ = GdiFlush();
-                let n = card.image.len();
-                card.image
-                    .copy_from_slice(std::slice::from_raw_parts(card.bits, n));
-                mask(&mut card.image, self.width, self.height, self.radius);
+                // The top-down DIB doubles as the cached, premultiplied surface.
+                // DWM crops it to the visible height. Frames only change geometry.
+                let pixels =
+                    std::slice::from_raw_parts_mut(card.bits, (self.width * self.height) as usize);
+                mask(pixels, self.width, self.height, self.radius);
             }
             drop(cache);
             let _ = EndPaint(hwnd, &ps);
@@ -172,8 +207,10 @@ impl Slide {
         if self.start.get().is_none() {
             self.start.set(Some(Instant::now()));
             self.advance(hwnd);
-        } else if self.clock.borrow().is_none() {
-            self.present(hwnd, self.top, self.height);
+        } else {
+            // A hover redraw may happen between two motion steps at the same y.
+            let (y, visible) = self.frame(self.progress.get());
+            self.present(hwnd, y, visible);
         }
     }
 
@@ -181,22 +218,30 @@ impl Slide {
         let Some(start) = self.start.get() else {
             return;
         };
-        let (y, visible) = if self.clock.borrow().is_some() {
-            self.frame(start.elapsed())
+        let progress = if let Some((at, initial)) = self.closing.get() {
+            reverse(initial, at.elapsed())
+        } else if self.clock.borrow().is_some() {
+            (start.elapsed().as_secs_f32() * 1000. / OPEN_MS).min(1.)
         } else {
-            (self.top, self.height)
+            1.
         };
-        self.present(hwnd, y, visible);
-        if y == self.top {
+        let (y, visible) = self.frame(progress);
+        let previous = self.progress.replace(progress);
+        // Avoid resubmitting duplicate integer positions at either end of the curve.
+        if self.frame(previous).0 != y || previous == 0. {
+            self.present(hwnd, y, visible);
+        }
+        if self.closing.get().is_some() {
+            if progress <= 0. || !self.request() {
+                self.clock.borrow_mut().take();
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+        } else if progress >= 1. || !self.request() {
             self.clock.borrow_mut().take();
-        } else if !self
-            .clock
-            .borrow()
-            .as_ref()
-            .is_some_and(|tx| tx.send(()).is_ok())
-        {
-            self.clock.borrow_mut().take();
-            self.present(hwnd, self.top, self.height);
+            if progress < 1. {
+                self.progress.set(1.);
+                self.present(hwnd, self.top, self.height);
+            }
         }
     }
 
@@ -204,8 +249,6 @@ impl Slide {
         let cache = self.card.borrow();
         let Some(card) = cache.as_ref() else { return };
         unsafe {
-            let pixels = std::slice::from_raw_parts_mut(card.bits, card.image.len());
-            reveal_rows(pixels, &card.image, self.width, visible);
             let mem = card.mem;
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -219,7 +262,7 @@ impl Slide {
                 Some(&POINT { x: self.x, y }),
                 Some(&SIZE {
                     cx: self.width,
-                    cy: self.height,
+                    cy: visible.max(1),
                 }),
                 Some(mem),
                 Some(&POINT::default()),
@@ -229,12 +272,6 @@ impl Slide {
             );
         }
     }
-}
-
-fn reveal_rows(frame: &mut [u32], image: &[u32], width: i32, visible: i32) {
-    let split = (visible * width) as usize;
-    frame[..split].copy_from_slice(&image[..split]);
-    frame[split..].fill(0);
 }
 
 // Use the full card for corner distances, never the temporary visible height.
@@ -261,6 +298,55 @@ fn mask(pixels: &mut [u32], width: i32, height: i32, radius: i32) {
     }
 }
 
+// Detach live state immediately. Late messages must never reach a newly
+// opened picker or tray, even when it is on another display.
+thread_local! {
+    static CLOSING: RefCell<Vec<(HWND, Rc<Slide>)>> = const { RefCell::new(Vec::new()) };
+}
+const FINISH: usize = 0x515;
+
+pub fn close(hwnd: HWND, slide: impl Into<Rc<Slide>>) {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let slide = slide.into();
+        CLOSING.with_borrow_mut(|list| list.push((hwnd, slide.clone())));
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd, false);
+        if !slide.dismiss(hwnd) || SetTimer(Some(hwnd), FINISH, CLOSE_MS as u32 + 80, None) == 0 {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+/// All three popup procedures call this before touching their active model.
+pub fn closing(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let slide = CLOSING.with_borrow(|list| {
+        list.iter()
+            .find(|(owner, _)| *owner == hwnd)
+            .map(|(_, slide)| slide.clone())
+    })?;
+    unsafe {
+        match msg {
+            FRAME => slide.advance(hwnd),
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            WM_NCHITTEST => return Some(LRESULT(HTTRANSPARENT as isize)),
+            WM_TIMER if wp.0 == FINISH => {
+                let _ = DestroyWindow(hwnd);
+            }
+            WM_NCDESTROY => {
+                CLOSING.with_borrow_mut(|list| list.retain(|(owner, _)| *owner != hwnd));
+                return Some(DefWindowProcW(hwnd, msg, wp, lp));
+            }
+            WM_CLOSE | WM_CANCELMODE | WM_TIMER => {}
+            _ => return Some(DefWindowProcW(hwnd, msg, wp, lp)),
+        }
+        Some(LRESULT(0))
+    }
+}
+
 pub fn tick(hwnd: HWND) {
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
@@ -269,18 +355,20 @@ pub fn tick(hwnd: HWND) {
 mod tests {
     use super::*;
     #[test]
-    fn reveal_cuts_through_the_card_without_drawing_a_bottom_border() {
-        let mut full = [0xffffffff; 40 * 32];
-        mask(&mut full, 40, 32, 6);
-        let mut pixels = [0xffffffff; 40 * 32];
-        reveal_rows(&mut pixels, &full, 40, 15);
-        assert!(pixels[15 * 40..].iter().all(|&p| p == 0));
-        assert_eq!(pixels[14 * 40 + 20], 0xffffffff);
-        assert_eq!(pixels[0], 0);
+    fn closing_during_opening_starts_at_the_last_frame() {
+        let start = 0.6;
+        let progress = |elapsed| reverse(start, elapsed);
+        assert_eq!(progress(Duration::ZERO), start);
+        assert!((0.0..start).contains(&progress(Duration::from_millis(32))));
+        assert_eq!(progress(Duration::from_millis(CLOSE_MS as u64)), 0.);
+    }
 
-        assert_eq!(&pixels[..15 * 40], &full[..15 * 40]);
-        assert_ne!(full[31 * 40 + 20], 0xffffffff);
-        reveal_rows(&mut pixels, &full, 40, 32);
-        assert_eq!(pixels, full);
+    #[test]
+    fn visible_rows_keep_the_original_corner_mask() {
+        let mut pixels = [0xffffffff; 40 * 32];
+        mask(&mut pixels, 40, 32, 6);
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[14 * 40 + 20], 0xffffffff);
+        assert_ne!(pixels[31 * 40], 0xffffffff);
     }
 }

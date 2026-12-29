@@ -1,10 +1,10 @@
-<p align="center"><img src="public/mark.svg" alt="TaskMorph" width="72"></p>
+<p align="center"><img src="docs/mark.svg" alt="TaskMorph" width="72"></p>
 
 <h1 align="center">TaskMorph</h1>
 
 <p align="center">
   Настраиваемая панель задач для Windows 11<br>
-  <strong>0.9.0 · Windows 11 x64 · Rust</strong>
+  <strong>0.9.1 · Windows 11 x64 · Rust</strong>
 </p>
 
 <p align="center">
@@ -42,7 +42,13 @@ TaskMorph скрывает панель Explorer на время работы. �
 .\taskmorph-shell.exe --exit
 ```
 
+## Закрепление приложений
+
+Нажмите правой кнопкой на значок приложения. Если Windows предоставляет команду закрепления или открепления, она меняет и системную панель. **Закрепить в TaskMorph** сохраняет ярлык в `%LOCALAPPDATA%\TaskMorph\TaskBar`. **Открепить от TaskMorph** удаляет локальное закрепление или скрывает импортированный ярлык только в TaskMorph. Значок открытого окна остаётся до его закрытия.
+
 ## Настройки
+
+Язык интерфейса общий для Config и Shell. Выберите «Как в Windows», «Русский» или «English» и нажмите «Применить». Панель обновится без перезапуска.
 
 Нажмите **Применить**, чтобы сохранить `config.json` рядом с EXE и обновить панели на всех мониторах. Если Shell закрыт, настройки загрузятся при следующем запуске. Закрытие редактора отменяет несохранённые изменения.
 
@@ -61,5 +67,3 @@ cargo build --workspace --release --locked
 ```
 
 Все три программы собираются в `target/release/`.
-
-[Shell + Guard](crates/shell/) · [Настройки](crates/config/) · [Общие типы и конфигурация](crates/common/) · [GitLab Pages](public/index.html)

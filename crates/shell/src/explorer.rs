@@ -9,7 +9,9 @@ use crate::recovery::{HIDDEN, READY, taskbars};
 pub fn hide(primary_only: bool) {
     taskbars(|hwnd| unsafe {
         if primary_only && !super::primary(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
-            if !GetPropW(hwnd, HIDDEN).0.is_null() && ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE).as_bool() {
+            if !GetPropW(hwnd, HIDDEN).0.is_null()
+                && ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE).as_bool()
+            {
                 let _ = RemovePropW(hwnd, HIDDEN);
             }
             return;
@@ -133,6 +135,113 @@ fn system_command(hwnd: HWND, command: u32, fallback: SHOW_WINDOW_CMD) {
         {
             let _ = ShowWindowAsync(hwnd, fallback);
         }
+    }
+}
+
+pub fn window_menu(
+    panel: HWND,
+    window: HWND,
+    point: POINT,
+    menu: HMENU,
+    icon: Option<HICON>,
+    extended: bool,
+    pinned: bool,
+) -> u32 {
+    unsafe {
+        if !window.is_invalid()
+            && IsWindow(Some(window)).as_bool()
+            && IsWindowEnabled(window).as_bool()
+        {
+            let style = WINDOW_STYLE(GetWindowLongW(window, GWL_STYLE) as u32);
+            let minimized = IsIconic(window).as_bool();
+            let maximized = IsZoomed(window).as_bool();
+
+            let system = GetSystemMenu(window, false);
+            let controls = if extended {
+                CreatePopupMenu().ok().filter(|sub| {
+                    let name = i18n::wide(k::WINDOW_CONTROLS);
+                    if AppendMenuW(menu, MF_POPUP, sub.0 as usize, name).is_err() {
+                        let _ = DestroyMenu(*sub);
+                        return false;
+                    }
+                    true
+                })
+            } else {
+                None
+            };
+            // The target window supplies command availability, TaskMorph supplies the labels.
+            for (command, enabled, key) in [
+                (SC_RESTORE, minimized || maximized, k::RESTORE),
+                (
+                    SC_MINIMIZE,
+                    !minimized && style.contains(WS_MINIMIZEBOX),
+                    k::MINIMIZE,
+                ),
+                (
+                    SC_MAXIMIZE,
+                    !maximized && style.contains(WS_MAXIMIZEBOX),
+                    k::MAXIMIZE,
+                ),
+                (SC_CLOSE, true, k::CLOSE_WINDOW),
+            ] {
+                if command != SC_CLOSE && !extended {
+                    continue;
+                }
+                let state = GetMenuState(system, command, MF_BYCOMMAND);
+                let close_disabled = command == SC_CLOSE
+                    && state != u32::MAX
+                    && state & (MF_DISABLED | MF_GRAYED).0 != 0;
+                let flags = if enabled && !close_disabled {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                };
+                let _ = AppendMenuW(
+                    if command == SC_CLOSE {
+                        menu
+                    } else {
+                        controls.unwrap_or(menu)
+                    },
+                    flags,
+                    command as usize,
+                    i18n::wide(key),
+                );
+            }
+        }
+        let _ = SetForegroundWindow(panel);
+        let command = if extended {
+            None
+        } else {
+            menu_style::track(panel, menu, point, icon, pinned)
+        }
+        .unwrap_or_else(|| {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN,
+                point.x,
+                point.y,
+                None,
+                panel,
+                None,
+            )
+            .0 as u32
+        });
+
+        let _ = PostMessageW(Some(panel), WM_NULL, WPARAM(0), LPARAM(0));
+        if command < SC_SIZE || window.is_invalid() || !IsWindow(Some(window)).as_bool() {
+            return command;
+        }
+        let _ = SetForegroundWindow(window);
+        match command {
+            SC_RESTORE => system_command(window, command, SW_RESTORE),
+            SC_MINIMIZE => system_command(window, command, SW_MINIMIZE),
+            SC_MAXIMIZE => system_command(window, command, SW_MAXIMIZE),
+            SC_CLOSE => {
+                let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            _ => {}
+        }
+        command
     }
 }
 

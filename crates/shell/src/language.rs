@@ -2,7 +2,7 @@
 //! exposing its input indicator while the native taskbar is hidden.
 use super::*;
 use windows::Win32::Globalization::{
-    GetLocaleInfoW, GetUserDefaultUILanguage, LOCALE_SISO639LANGNAME, LOCALE_SLOCALIZEDDISPLAYNAME,
+    GetLocaleInfoW, LOCALE_SISO639LANGNAME, LOCALE_SLOCALIZEDDISPLAYNAME,
 };
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -29,7 +29,6 @@ struct Picker {
     limit: usize,
     hover: Option<usize>,
     slide: popup::Slide,
-    ru: bool,
 }
 thread_local! { static PICKER:RefCell<Option<(HWND,Picker)>>=const{RefCell::new(None)}; }
 
@@ -48,7 +47,7 @@ fn code(lang: u32) -> String {
     }
 }
 
-fn description(key: HKL, ru: bool) -> Layout {
+fn description(key: HKL) -> Layout {
     let value = key.0 as usize as u32;
     let lang = value & 0xffff;
     let layout = value >> 16;
@@ -68,13 +67,9 @@ fn description(key: HKL, ru: bool) -> Layout {
         "SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\{id:08X}"
     ));
     let keyboard = if id == 0x409 {
-        "US".to_string()
+        tr(k::US_LAYOUT).into()
     } else if id == 0x419 {
-        if ru {
-            "Русская".into()
-        } else {
-            "Russian".into()
-        }
+        tr(k::RUSSIAN_LAYOUT).into()
     } else if unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -129,11 +124,7 @@ pub fn install_tip(panel: HWND, height: i32) {
         ) else {
             return;
         };
-        let help = if GetUserDefaultUILanguage() == 0x419 {
-            w!("Переключить раскладку клавиатуры (Win + Пробел)")
-        } else {
-            w!("Switch keyboard layout (Win + Spacebar)")
-        };
+        let help = i18n::wide(k::KEYBOARD_TIP);
         let mut tool = TTTOOLINFOW {
             cbSize: size_of::<TTTOOLINFOW>() as u32,
             hwnd: panel,
@@ -260,38 +251,25 @@ impl Picker {
                     0x00e2d9e0,
                 )
             }
-            let title = if self.ru {
-                "Раскладка клавиатуры"
-            } else {
-                "Keyboard layout"
-            };
-            let key_name = if self.ru { "Пробел" } else { "Spacebar" };
-            let font_for = |sz| {
-                CreateFontW(
-                    -dp(sz),
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    0,
-                    w!("Segoe UI"),
-                )
+            let title = tr(k::KEYBOARD);
+            let key_name = tr(k::SPACE);
+            // The same GDI faces and sizes must be used for layout and paint.
+            let fonts = [11, 12, 14].map(|size| paint::font(dp(size), 400, paint::TEXT_FACE));
+            let font_for = |size| match size {
+                11 => fonts[0],
+                12 => fonts[1],
+                _ => fonts[2],
             };
             let measure = |value: &str, size| {
                 let font = font_for(size);
+                if font.is_invalid() {
+                    return 0;
+                }
                 let old = SelectObject(dc, font.into());
                 let chars: Vec<u16> = value.encode_utf16().collect();
                 let mut extent = SIZE::default();
                 let _ = GetTextExtentPoint32W(dc, &chars, &mut extent);
                 SelectObject(dc, old);
-                let _ = DeleteObject(font.into());
                 extent.cx
             };
             let badge = dp(16) + measure(title, 14) + dp(9);
@@ -374,6 +352,9 @@ impl Picker {
                         bottom: y + height,
                     };
                     let font = font_for(sz);
+                    if font.is_invalid() {
+                        return;
+                    }
                     let prev = SelectObject(dc, font.into());
                     SetTextColor(dc, COLORREF(color));
                     let mut v: Vec<_> = value.encode_utf16().collect();
@@ -384,7 +365,6 @@ impl Picker {
                         DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | DT_END_ELLIPSIS,
                     );
                     SelectObject(dc, prev);
-                    let _ = DeleteObject(font.into());
                 };
             text(
                 dp(16),
@@ -441,14 +421,15 @@ impl Picker {
                 line,
                 self.width - dp(24),
                 self.height - line,
-                if self.ru {
-                    "Дополнительные параметры клавиатуры"
-                } else {
-                    "More keyboard settings"
-                },
+                tr(k::KEYBOARD_SETTINGS),
                 12,
                 0x004c4547,
             );
+            for font in fonts {
+                if !font.is_invalid() {
+                    let _ = DeleteObject(font.into());
+                }
+            }
         }
     }
 }
@@ -461,7 +442,7 @@ fn select(hwnd: HWND, i: usize) {
         return;
     };
     unsafe {
-        let _ = DestroyWindow(hwnd);
+        dismiss(hwnd);
         if let Some(key) = keyboard {
             if !target.is_invalid() && GetWindowThreadProcessId(target, None) == tid {
                 let _ = SetForegroundWindow(target);
@@ -487,6 +468,13 @@ fn select(hwnd: HWND, i: usize) {
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if let Some(result) = popup::closing(hwnd, msg, wp, lp) {
+            return result;
+        }
+        if msg == WM_CLOSE {
+            dismiss(hwnd);
+            return LRESULT(0);
+        }
         match msg {
             WM_ACTIVATE if wp.0 & 0xffff == 0 => {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -543,7 +531,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
-                let _ = DestroyWindow(hwnd);
+                dismiss(hwnd);
             }
             WM_MOUSEWHEEL | WM_KEYDOWN => {
                 let mut choice = None;
@@ -611,16 +599,22 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
+fn dismiss(hwnd: HWND) {
+    if PICKER.with_borrow(|s| s.as_ref().is_some_and(|(owner, _)| *owner == hwnd)) {
+        close();
+    }
+}
+
 pub fn close() {
-    if let Some(hwnd) = PICKER.with_borrow(|s| s.as_ref().map(|p| p.0)) {
-        let _ = unsafe { DestroyWindow(hwnd) };
+    if let Some((hwnd, state)) = PICKER.take() {
+        popup::close(hwnd, state.slide);
     }
 }
 
 pub fn open(panel: HWND) -> Result<()> {
     unsafe {
-        if let Some(old) = PICKER.with_borrow(|s| s.as_ref().map(|p| p.0)) {
-            let _ = DestroyWindow(old);
+        if PICKER.with_borrow(Option::is_some) {
+            close();
             return Ok(());
         }
         let target = GetForegroundWindow();
@@ -633,8 +627,7 @@ pub fn open(panel: HWND) -> Result<()> {
         let mut keys = vec![HKL::default(); n as usize];
         let count = GetKeyboardLayoutList(Some(&mut keys));
         keys.truncate(count.max(0) as usize);
-        let ru = GetUserDefaultUILanguage() == 0x419;
-        let rows: Vec<_> = keys.into_iter().map(|key| description(key, ru)).collect();
+        let rows: Vec<_> = keys.into_iter().map(description).collect();
         if rows.is_empty() {
             return Ok(());
         }
@@ -663,7 +656,7 @@ pub fn open(panel: HWND) -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             NAME,
-            w!("Keyboard layout"),
+            i18n::wide(k::KEYBOARD),
             WS_POPUP,
             left,
             top,
@@ -695,7 +688,6 @@ pub fn open(panel: HWND) -> Result<()> {
                     limit,
                     hover: None,
                     slide,
-                    ru,
                 },
             ))
         });

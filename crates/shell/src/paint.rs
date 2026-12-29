@@ -43,7 +43,11 @@ fn styled_layout(
     let margin = dp(look.margin_left).min(width / 8);
     let right_pad = dp(look.margin_right).min(width / 8);
     let padding = dp(look.padding).min(width / 12);
-    let gap = if look.mode == Mode::Compact { 0 } else { dp(look.gap).min(width / 10) };
+    let gap = if look.mode == Mode::Compact {
+        0
+    } else {
+        dp(look.gap).min(width / 10)
+    };
     let mut buttons = vec![Button {
         left: margin,
         right: if items.widgets { margin + u } else { margin },
@@ -295,14 +299,17 @@ enum Foreground {
     Icon(HICON, i32, i32, i32),
 }
 
-pub(super) fn label(dc: HDC, mut area: RECT, text: &str, size: i32, face: PCWSTR) {
+pub(super) const TEXT_FACE: PCWSTR = w!("Segoe UI Variable Text");
+
+/// Use the same grayscale antialiasing on premultiplied layered surfaces.
+pub(super) fn font(size: i32, weight: i32, face: PCWSTR) -> HFONT {
     unsafe {
-        let font = CreateFontW(
+        CreateFontW(
             -size,
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,
@@ -312,7 +319,16 @@ pub(super) fn label(dc: HDC, mut area: RECT, text: &str, size: i32, face: PCWSTR
             ANTIALIASED_QUALITY,
             0,
             face,
-        );
+        )
+    }
+}
+
+pub(super) fn label(dc: HDC, mut area: RECT, text: &str, size: i32, face: PCWSTR) {
+    unsafe {
+        let font = font(size, 400, face);
+        if font.is_invalid() {
+            return;
+        }
         let old = SelectObject(dc, font.into());
         let mut chars: Vec<_> = text.encode_utf16().collect();
         DrawTextW(
@@ -620,7 +636,7 @@ fn render(
     };
     let h = area.bottom;
     let scale = |n: i32| (n * h + 24) / 48;
-    let text = |r, t: &str, size| label(dc, r, t, scale(size), w!("Segoe UI Variable Text"));
+    let text = |r, t: &str, size| label(dc, r, t, scale(size), TEXT_FACE);
     let glyph = |r, t: &str, size| label(dc, r, t, scale(size), w!("Segoe Fluent Icons"));
     unsafe {
         SetBkMode(dc, TRANSPARENT);
@@ -698,7 +714,9 @@ fn render(
                 );
             }
             Action::Search | Action::Tasks => {}
-            Action::Microphone => layers.borrow_mut().push(Foreground::Microphone(r, scale(16))),
+            Action::Microphone => layers
+                .borrow_mut()
+                .push(Foreground::Microphone(r, scale(16))),
             Action::Language => text(r, &language::indicator(), 12),
             Action::Tray => glyph(r, "\u{e70e}", 14),
             Action::Quick => {
@@ -1016,10 +1034,19 @@ mod tests {
     #[test]
     fn microphone_only_takes_space_during_capture() {
         for active in [false, true] {
-            let items = Items { microphone: active, ..Items::default() };
+            let items = Items {
+                microphone: active,
+                ..Items::default()
+            };
             let buttons = layout(1920, 48, &[], 0, items, None);
-            let mic = buttons.iter().find(|b| b.action == Action::Microphone).unwrap();
-            let language = buttons.iter().find(|b| b.action == Action::Language).unwrap();
+            let mic = buttons
+                .iter()
+                .find(|b| b.action == Action::Microphone)
+                .unwrap();
+            let language = buttons
+                .iter()
+                .find(|b| b.action == Action::Language)
+                .unwrap();
             assert_eq!(mic.right - mic.left, if active { 36 } else { 0 });
             assert_eq!(mic.right, language.left);
         }

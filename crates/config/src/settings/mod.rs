@@ -173,6 +173,8 @@ fn open() -> Result<()> {
         };
 
         state.load();
+        crate::i18n::select(state.cfg.language);
+        let _ = SetWindowTextW(hwnd, &windows::core::HSTRING::from(tr(k::TITLE)));
         decorate(hwnd, state.ui.colors.dark, DWMSBT_MAINWINDOW);
         STATE.set(Some(state));
 

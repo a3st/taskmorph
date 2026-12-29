@@ -1,7 +1,12 @@
 //! Native TaskMorph shell. Settings are read only at startup and on Apply.
 #![windows_subsystem = "windows"]
+mod appmenu;
 mod flyouts;
+mod i18n;
+mod jumps;
+use crate::i18n::{keys as k, tr};
 mod language;
+mod menu_style;
 mod notifications;
 mod paint;
 mod pins;
@@ -65,13 +70,40 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
+fn button_at(buttons: &[paint::Button], x: i32) -> Option<Action> {
+    buttons
+        .iter()
+        .find(|b| (b.left..b.right).contains(&x))
+        .map(|b| b.action)
+}
+
+#[test]
+fn right_click_targets_the_visible_window_at_the_button_edge() {
+    let first = Action::Window(HWND(1 as _));
+    let second = Action::Window(HWND(2 as _));
+    let buttons = [
+        paint::Button {
+            left: 10,
+            right: 50,
+            action: first,
+        },
+        paint::Button {
+            left: 50,
+            right: 75,
+            action: second,
+        },
+    ];
+    assert_eq!(button_at(&buttons, 49), Some(first));
+    assert_eq!(button_at(&buttons, 50), Some(second));
+    assert_eq!(button_at(&buttons, 75), None);
+}
+
+fn action_at(hwnd: HWND, x: i32) -> Option<Action> {
+    STATE.with_borrow(|s| button_at(&paint::buttons(hwnd, &s.slots, s.page), x))
+}
+
 fn click(hwnd: HWND, x: i32) {
-    let action = STATE.with_borrow(|s| {
-        paint::buttons(hwnd, &s.slots, s.page)
-            .into_iter()
-            .find(|b| b.left <= x && x < b.right)
-            .map(|b| b.action)
-    });
+    let action = action_at(hwnd, x);
     if action != Some(Action::Tray) {
         tray::close();
     }
@@ -98,7 +130,9 @@ fn click(hwnd: HWND, x: i32) {
         Some(Action::Window(window)) => explorer::switch(window),
         Some(Action::Tray) => tray::open(hwnd),
         Some(Action::Microphone) => {
-            let _ = std::process::Command::new("explorer.exe").arg("ms-settings:privacy-microphone").spawn();
+            let _ = std::process::Command::new("explorer.exe")
+                .arg("ms-settings:privacy-microphone")
+                .spawn();
         }
         Some(Action::Quick) => flyouts::shell_action(VK_A),
         Some(Action::Clock) => flyouts::shell_action(VK_N),
@@ -119,7 +153,7 @@ fn settings() {
             MessageBoxW(
                 None,
                 &windows::core::HSTRING::from(e.to_string()),
-                w!("TaskMorph Config"),
+                i18n::wide(k::CONFIG_TITLE),
                 MB_ICONERROR,
             );
         }
@@ -127,16 +161,20 @@ fn settings() {
 }
 
 fn menu(hwnd: HWND, x: i32) {
-    let start = animated_at(hwnd, x) == Some(Action::Start);
+    let action = action_at(hwnd, x);
     tray::close();
     language::close();
-    if start {
+    if action == Some(Action::Start) {
         explorer::shortcut(VK_X);
         return;
     }
     unsafe {
         let mut point = POINT::default();
         if GetCursorPos(&mut point).is_err() {
+            return;
+        }
+        if let Some(app @ (Action::Window(_) | Action::Pin(_))) = action {
+            appmenu::show(hwnd, app, point);
             return;
         }
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -149,7 +187,12 @@ fn menu(hwnd: HWND, x: i32) {
         if let Some(bar) = bar {
             let coords = point.x as u16 as usize | ((point.y as u16 as usize) << 16);
             let _ = SetForegroundWindow(hwnd);
-            let _ = PostMessageW(Some(bar), WM_CONTEXTMENU, WPARAM(bar.0 as usize), LPARAM(coords as isize));
+            let _ = PostMessageW(
+                Some(bar),
+                WM_CONTEXTMENU,
+                WPARAM(bar.0 as usize),
+                LPARAM(coords as isize),
+            );
         }
     }
 }
@@ -196,6 +239,13 @@ fn sync_panels() {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(
+        msg,
+        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
+    ) && let Some(result) = appmenu::forward(hwnd, msg, wp, lp)
+    {
+        return result;
+    }
     match msg {
         common::APPLY => {
             // Validate before publishing. The message carries no pointers, paths or executable commands.
@@ -205,6 +255,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if unsafe { SetTimer(Some(hwnd), 2, 1, None) } == 0 {
                 return LRESULT(0);
             }
+            i18n::select(next.language);
             STATE.with_borrow_mut(|s| {
                 s.config = next;
                 s.page = 0;
@@ -212,6 +263,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(1);
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            if msg == WM_SETTINGCHANGE {
+                i18n::select(STATE.with_borrow(|s| s.config.language));
+            }
             THEME.set(None);
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         }
@@ -294,6 +348,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_RBUTTONUP => menu(hwnd, lp.0 as i16 as i32),
         WM_TIMER if wp.0 == 1 => {
+            pins::refresh();
             refresh_slots();
             sync_panels();
         }
@@ -356,15 +411,7 @@ unsafe extern "system" fn screen(monitor: HMONITOR, _: HDC, area: *mut RECT, dat
 }
 
 fn animated_at(hwnd: HWND, x: i32) -> Option<Action> {
-    STATE.with_borrow(|s| {
-        paint::buttons(hwnd, &s.slots, s.page)
-            .iter()
-            .find(|b| {
-                matches!(b.action, Action::Start | Action::Search | Action::Tasks)
-                    && (b.left..b.right).contains(&x)
-            })
-            .map(|b| b.action)
-    })
+    action_at(hwnd, x).filter(|a| matches!(a, Action::Start | Action::Search | Action::Tasks))
 }
 
 fn animate(hwnd: HWND) {
@@ -435,29 +482,11 @@ fn notification_host(host: &mut Option<notifications::Host>) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<()> {
+fn run(settings: common::config::Config) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let path = common::config::path();
-        let settings = if path.exists() {
-            common::config::load(&path).unwrap_or_else(|e| {
-                MessageBoxW(
-                    None,
-                    &windows::core::HSTRING::from(e),
-                    w!("TaskMorph — config.json"),
-                    MB_ICONWARNING,
-                );
-                common::config::Config {
-                    enabled: false,
-                    ..Default::default()
-                }
-            })
-        } else {
-            common::config::Config::default()
-        };
         STATE.with_borrow_mut(|s| s.config = settings);
-        let pins = pins::load();
-        STATE.with_borrow_mut(|s| s.pins = pins);
+        pins::refresh();
         let class = WNDCLASSW {
             hInstance: GetModuleHandleW(None)?.into(),
             lpszClassName: CLASS,
@@ -516,8 +545,18 @@ fn main() {
         explorer::restore();
         return;
     }
-    if !unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool()
-        && common::config::load(&common::config::path()).is_ok_and(|cfg| cfg.run_admin)
+    let path = common::config::path();
+    let loaded = if path.exists() {
+        common::config::load(&path)
+    } else {
+        Ok(common::config::Config::default())
+    };
+    if let Ok(cfg) = &loaded {
+        i18n::select(cfg.language);
+    }
+    if let Ok(cfg) = &loaded
+        && cfg.run_admin
+        && !unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool()
     {
         unsafe {
             let path = windows::core::HSTRING::from(common::shell_path().as_os_str());
@@ -532,7 +571,7 @@ fn main() {
             if result.0 as usize <= 32 {
                 MessageBoxW(
                     None,
-                    w!("Не удалось запустить оболочку с правами администратора."),
+                    i18n::wide(k::ELEVATION_FAILED),
                     w!("TaskMorph"),
                     MB_ICONWARNING,
                 );
@@ -549,7 +588,21 @@ fn main() {
         return;
     }
     explorer::restore();
-    let result = run();
+    let settings = loaded.unwrap_or_else(|error| {
+        unsafe {
+            MessageBoxW(
+                None,
+                &windows::core::HSTRING::from(error),
+                w!("TaskMorph — config.json"),
+                MB_ICONWARNING,
+            );
+        }
+        common::config::Config {
+            enabled: false,
+            ..Default::default()
+        }
+    });
+    let result = run(settings);
     for hwnd in panels() {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
