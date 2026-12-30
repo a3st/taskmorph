@@ -64,6 +64,15 @@ unsafe extern "system" fn event_callback(
         ) && GetAncestor(window, GA_ROOT) == window
             && IsWindowVisible(window).as_bool()
         {
+            if event == EVENT_OBJECT_SHOW
+                && !GetPropW(window, crate::recovery::HIDDEN).0.is_null()
+                && let Some(primary_only) = STATE.with(|state| {
+                    let s = state.try_borrow().ok()?;
+                    s.config.enabled.then_some(s.config.primary_only)
+                })
+            {
+                explorer::hide(primary_only);
+            }
             tray::menu_shown(window);
             if event == EVENT_OBJECT_SHOW {
                 flyouts::close_custom(window);

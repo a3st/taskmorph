@@ -253,6 +253,7 @@ pub fn refresh() {
     }
     let pins = load(paths);
     STATE.with_borrow_mut(|s| {
+        s.order.clear();
         s.pins = pins;
         s.page = 0;
     });

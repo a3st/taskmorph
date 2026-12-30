@@ -296,7 +296,7 @@ enum Foreground {
     Label(RECT, String, i32, PCWSTR),
     Microphone(RECT, i32),
     Logo(i32, bool),
-    Icon(HICON, i32, i32, i32),
+    Icon(HICON, i32, i32, i32, bool),
 }
 
 pub(super) const TEXT_FACE: PCWSTR = w!("Segoe UI Variable Text");
@@ -620,6 +620,45 @@ fn blend(a: u32, b: u32, amount: f32) -> u32 {
     channel(0) | channel(8) | channel(16)
 }
 
+fn drag_left(buttons: &[Button], x: i32, width: i32) -> i32 {
+    let mut apps = buttons
+        .iter()
+        .filter(|b| matches!(b.action, Action::Window(_) | Action::Pin(_)));
+    let Some(first) = apps.next() else { return x };
+    let last = apps.next_back().unwrap_or(first);
+    (x - width / 2).clamp(first.left, (last.right - width).max(first.left))
+}
+
+#[test]
+fn dragged_tile_stays_between_app_edges() {
+    let buttons = [
+        Button {
+            left: 0,
+            right: 40,
+            action: Action::Start,
+        },
+        Button {
+            left: 40,
+            right: 80,
+            action: Action::Pin(0),
+        },
+        Button {
+            left: 80,
+            right: 120,
+            action: Action::Window(HWND(1 as _)),
+        },
+        Button {
+            left: 120,
+            right: 160,
+            action: Action::Clock,
+        },
+    ];
+    assert_eq!(drag_left(&buttons, -200, 40), 40);
+    assert_eq!(drag_left(&buttons, 90, 40), 70);
+    assert_eq!(drag_left(&buttons, 500, 40), 80);
+    assert_eq!(drag_left(&buttons[..2], 500, 40), 40);
+}
+
 fn render(
     panel: HWND,
     dc: HDC,
@@ -649,23 +688,40 @@ fn render(
         })
     });
     let front = unsafe { GetForegroundWindow() };
-    for b in buttons {
+    let dragged = STATE.with_borrow(|s| {
+        s.drag
+            .filter(|d| d.owner == panel && d.active)
+            .map(|d| d.source)
+    });
+    // Paint the moving tile last so it covers the icons sliding underneath.
+    for b in buttons
+        .iter()
+        .filter(|b| Some(b.action) != dragged)
+        .chain(buttons.iter().filter(|b| Some(b.action) == dragged))
+    {
+        let moving = Some(b.action) == dragged;
+        let width = b.right - b.left;
+        let left = if moving {
+            drag_left(buttons, mouse.x, width)
+        } else {
+            b.left
+        };
         let r = RECT {
-            left: b.left,
-            right: b.right,
+            left,
+            right: left + width,
             ..area
         };
         if b.right <= b.left {
             continue;
         }
-        let center = (b.left + b.right) / 2;
+        let center = left + width / 2;
         let inset = |dx, dy| RECT {
             left: r.left + dx,
             right: r.right - dx,
             top: dy,
             bottom: h - dy,
         };
-        let hover = unsafe { PtInRect(&r, mouse) }.as_bool();
+        let hover = moving || (dragged.is_none() && unsafe { PtInRect(&r, mouse) }.as_bool());
         let selected = b.action == Action::Window(front)
             || (matches!(b.action,Action::Window(w) if pins::folder(w)) && pins::folder(front));
         let frame = if let Action::Window(window) = b.action {
@@ -794,8 +850,11 @@ fn render(
                     Action::Window(window) => STATE
                         .with_borrow(|s| {
                             let slot = s.slots.iter().position(|a| *a == b.action)?;
+                            let Action::Pin(index) = *s.order.get(slot)? else {
+                                return None;
+                            };
                             s.pins
-                                .get(slot)
+                                .get(index)
                                 .map(|p| p.icon)
                                 .filter(|icon| !icon.is_invalid())
                         })
@@ -815,6 +874,7 @@ fn render(
                     center - side / 2,
                     (h - side) / 2,
                     side,
+                    moving,
                 ));
                 if let Some(frame) = frame {
                     let idle = (6. + frame.focus * 10.) * h as f32 / 48.;
@@ -953,7 +1013,34 @@ pub fn draw(hwnd: HWND) {
                         start_logo(mem, x, h, 0., -1., hover)
                     }
                 }
-                Foreground::Icon(icon, x, y, side) => draw_icon(mem, icon, x, y, side),
+                Foreground::Icon(icon, x, y, side, false) => draw_icon(mem, icon, x, y, side),
+                Foreground::Icon(icon, x, y, side, true) => {
+                    // Blend only the moving icon with the already painted background.
+                    let stride = area.right as usize;
+                    let x = x.clamp(0, (area.right - side).max(0));
+                    if side > area.right {
+                        continue;
+                    }
+                    let rows = (y + pad).max(0)..(y + pad + side).min(area.bottom);
+                    let _ = GdiFlush();
+                    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), len);
+                    let mut background = Vec::with_capacity((side * side) as usize);
+                    for row in rows.clone() {
+                        let start = row as usize * stride + x as usize;
+                        background.extend_from_slice(&pixels[start..start + side as usize]);
+                    }
+                    draw_icon(mem, icon, x, y, side);
+                    let _ = GdiFlush();
+                    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), len);
+                    for (row, saved) in rows.zip(background.chunks(side as usize)) {
+                        let start = row as usize * stride + x as usize;
+                        for (pixel, &base) in
+                            pixels[start..start + side as usize].iter_mut().zip(saved)
+                        {
+                            *pixel = blend(base, *pixel, 0.75);
+                        }
+                    }
+                }
             }
         }
         let _ = SetViewportOrgEx(mem, 0, 0, None);

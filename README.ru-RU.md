@@ -4,7 +4,7 @@
 
 <p align="center">
   Настраиваемая панель задач для Windows 11<br>
-  <strong>0.9.1 · Windows 11 x64 · Rust</strong>
+  <strong>0.9.2 · Windows 11 x64 · Rust</strong>
 </p>
 
 <p align="center">

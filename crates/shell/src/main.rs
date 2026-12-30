@@ -60,6 +60,8 @@ struct State {
     apps: Vec<HWND>,
     pins: Vec<pins::Pin>,
     slots: Vec<Action>,
+    order: Vec<Action>,
+    drag: Option<Drag>,
     page: usize,
     items: preferences::Items,
     dismiss_search: bool,
@@ -197,6 +199,129 @@ fn menu(hwnd: HWND, x: i32) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Drag {
+    owner: HWND,
+    start: i32,
+    source: Action,
+    active: bool,
+}
+
+fn crossed(buttons: &[paint::Button], source: Action, x: i32) -> Option<Action> {
+    let center = |b: &paint::Button| (b.left + b.right) / 2;
+    let origin = center(buttons.iter().find(|b| b.action == source)?);
+    buttons
+        .iter()
+        .filter(|b| matches!(b.action, Action::Pin(_) | Action::Window(_)))
+        .filter(|b| {
+            let mid = center(b);
+            (origin < mid && mid <= x) || (x <= mid && mid < origin)
+        })
+        .min_by_key(|b| (center(b) - x).abs())
+        .map(|b| b.action)
+}
+
+#[test]
+fn neighbor_moves_once_at_its_center() {
+    use Action::Pin;
+    let buttons: Vec<_> = (0..3)
+        .map(|i| paint::Button {
+            left: i * 40,
+            right: i * 40 + 40,
+            action: Pin(i as usize),
+        })
+        .collect();
+    assert_eq!(crossed(&buttons, Pin(1), 21), None);
+    assert_eq!(crossed(&buttons, Pin(1), 20), Some(Pin(0)));
+    assert_eq!(crossed(&buttons, Pin(0), 21), None);
+    assert_eq!(crossed(&buttons, Pin(0), 110), Some(Pin(2)));
+}
+
+fn move_drag(hwnd: HWND, x: i32) {
+    let threshold = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(1);
+    let Some(source) = STATE.with_borrow_mut(|s| {
+        let drag = s.drag.as_mut()?;
+        if drag.owner != hwnd {
+            return None;
+        }
+        drag.active |= (x - drag.start).abs() >= threshold;
+        drag.active.then_some(drag.source)
+    }) else {
+        return;
+    };
+    let buttons = STATE.with_borrow(|s| paint::buttons(hwnd, &s.slots, s.page));
+    let Some(target) = crossed(&buttons, source, x) else {
+        return;
+    };
+    STATE.with_borrow_mut(|s| {
+        if let Some(to) = s.slots.iter().position(|a| *a == target)
+            && let Some(from) = s.slots.iter().position(|a| *a == source)
+            && reorder(&mut s.slots, source, target)
+        {
+            let key = s.order.remove(from);
+            s.order.insert(to, key);
+        }
+    });
+    for panel in panels() {
+        let _ = unsafe { InvalidateRect(Some(panel), None, false) };
+    }
+}
+
+fn reorder(order: &mut Vec<Action>, source: Action, target: Action) -> bool {
+    let Some(from) = order.iter().position(|a| *a == source) else {
+        return false;
+    };
+    let Some(to) = order.iter().position(|a| *a == target) else {
+        return false;
+    };
+    if from == to {
+        return false;
+    }
+    order.remove(from);
+    order.insert(to, source);
+    true
+}
+
+#[test]
+fn drag_moves_both_ways_and_ignores_system_buttons() {
+    use Action::*;
+    let window = Window(HWND(1 as _));
+    let mut order = vec![Pin(0), Pin(1), window];
+    assert!(reorder(&mut order, window, Pin(0)));
+    assert_eq!(order, [window, Pin(0), Pin(1)]);
+    assert!(!reorder(&mut order, window, Start));
+    assert!(reorder(&mut order, window, Pin(1)));
+    assert_eq!(order, [Pin(0), Pin(1), window]);
+}
+
+impl State {
+    fn arrange(&mut self, slots: Vec<Action>) {
+        // A running pinned application occupies its shortcut's logical slot.
+        let keys: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, &action)| {
+                if i < self.pins.len() {
+                    Action::Pin(i)
+                } else {
+                    action
+                }
+            })
+            .collect();
+        self.order.retain(|key| keys.contains(key));
+        for &key in &keys {
+            if !self.order.contains(&key) {
+                self.order.push(key);
+            }
+        }
+        self.slots = self
+            .order
+            .iter()
+            .filter_map(|key| keys.iter().position(|k| k == key).map(|i| slots[i]))
+            .collect();
+    }
+}
+
 fn refresh_slots() {
     let mut apps = STATE.with_borrow(|s| s.apps.clone());
     explorer::refresh(&mut apps);
@@ -205,7 +330,7 @@ fn refresh_slots() {
     let items = preferences::read();
     STATE.with_borrow_mut(|s| {
         s.items = items;
-        s.slots = slots;
+        s.arrange(slots);
         s.apps = apps;
     });
 }
@@ -271,6 +396,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_PAINT => paint::draw(hwnd),
         WM_MOUSEMOVE => unsafe {
+            if STATE.with_borrow(|s| s.drag.is_some()) {
+                move_drag(hwnd, lp.0 as i16 as i32);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
         },
         WM_DESTROY => {
@@ -278,13 +406,31 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             paint::forget(hwnd);
             workarea::release(hwnd);
             STATE.with_borrow_mut(|s| {
+                if s.drag.is_some_and(|d| d.owner == hwnd) {
+                    s.drag = None;
+                }
                 if s.press.is_some_and(|p| p.0 == hwnd) {
                     s.press = None;
                 }
             })
         }
         WM_LBUTTONDOWN => {
-            let Some(action) = animated_at(hwnd, lp.0 as i16 as i32) else {
+            let x = lp.0 as i16 as i32;
+            if let Some(action @ (Action::Window(_) | Action::Pin(_))) = action_at(hwnd, x) {
+                STATE.with_borrow_mut(|s| {
+                    s.drag = Some(Drag {
+                        owner: hwnd,
+                        start: x,
+                        source: action,
+                        active: false,
+                    })
+                });
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
+            let Some(action) = animated_at(hwnd, x) else {
                 return LRESULT(0);
             };
             // The shell can dismiss Search between button-down and button-up.
@@ -299,6 +445,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             animate(hwnd);
         }
         WM_CAPTURECHANGED => STATE.with_borrow_mut(|s| {
+            if s.drag.is_some_and(|d| d.owner == hwnd) {
+                s.drag = None;
+            }
             if let Some((owner, _, true, action)) = s.press
                 && owner == hwnd
             {
@@ -324,6 +473,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP => {
             let x = lp.0 as i16 as i32;
+            if STATE.with_borrow(|s| s.drag.is_some()) {
+                move_drag(hwnd, x);
+                let drag = STATE.with_borrow_mut(|s| s.drag.take());
+                let _ = unsafe { ReleaseCapture() };
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                if let Some(drag) = drag
+                    && (drag.active
+                        || drag.owner != hwnd
+                        || action_at(hwnd, x) != Some(drag.source))
+                {
+                    return LRESULT(0);
+                }
+            }
             let pressed = STATE.with_borrow_mut(|s| {
                 if let Some((owner, _, true, action)) = s.press
                     && owner == hwnd
