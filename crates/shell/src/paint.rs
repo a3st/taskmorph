@@ -611,6 +611,88 @@ pub fn forget(panel: HWND) {
     MOTION.with_borrow_mut(|v| v.retain(|m| m.panel != panel));
 }
 
+// Average premultiplied color and coverage together, including transparent edges.
+fn average_block(rows: &[u32], stride: usize) -> u32 {
+    let mut low = 0;
+    let mut high = 0;
+    for row in rows.chunks(stride).take(4) {
+        for &pixel in &row[..4] {
+            low += pixel & 0x00ff00ff;
+            high += (pixel >> 8) & 0x00ff00ff;
+        }
+    }
+    (((low + 0x00080008) >> 4) & 0x00ff00ff) | (((high + 0x00080008) << 4) & 0xff00ff00)
+}
+
+#[test]
+fn icon_edges_keep_partial_coverage() {
+    let mut block = [0; 16];
+    block[..8].fill(0xffff8000);
+    assert_eq!(average_block(&block, 4), 0x80804000);
+}
+
+fn smooth_icon(icon: HICON, side: i32) -> Option<Vec<u32>> {
+    let size = side * 4;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            let _ = DeleteObject(bitmap.into());
+            return None;
+        }
+        let old = SelectObject(dc, bitmap.into());
+        let stride = size as usize;
+        std::ptr::write_bytes(bits.cast::<u32>(), 0, stride * stride);
+        let drawn = DrawIconEx(dc, 0, 0, icon, size, size, 0, None, DI_NORMAL);
+        let _ = GdiFlush();
+        let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), stride * stride);
+        let mut result = Vec::with_capacity((side * side) as usize);
+        if drawn.is_ok() {
+            for rows in pixels.chunks_exact(stride * 4) {
+                for x in (0..stride).step_by(4) {
+                    result.push(average_block(&rows[x..], stride));
+                }
+            }
+        }
+        let _ = SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bitmap.into());
+        (!result.is_empty()).then_some(result)
+    }
+}
+
+fn composite_icon(base: u32, alpha: u8, icon: u32, moving: bool) -> (u32, u8) {
+    // Both layers use premultiplied BGRA. Scale the source only during a drag.
+    let opacity = if moving { 191 } else { 255 };
+    let coverage = ((icon >> 24) * opacity + 127) / 255;
+    let channel = |shift: u32| {
+        let src = (icon >> shift) & 255;
+        let dst = (base >> shift) & 255;
+        ((src * opacity + dst * (255 - coverage) + 127) / 255).min(255) << shift
+    };
+    let out = coverage + (u32::from(alpha) * (255 - coverage) + 127) / 255;
+    (channel(0) | channel(8) | channel(16), out as u8)
+}
+
+#[test]
+fn opaque_icons_only_fade_while_dragging() {
+    assert_eq!(composite_icon(0, 100, 0xffff0000, false), (0xff0000, 255));
+    assert_eq!(composite_icon(0, 0, 0xffff0000, true), (0xbf0000, 191));
+    assert_eq!(composite_icon(0x123456, 100, 0, false), (0x123456, 100));
+}
+
 fn blend(a: u32, b: u32, amount: f32) -> u32 {
     let channel = |shift: u32| {
         let x = ((a >> shift) & 255) as f32;
@@ -996,7 +1078,7 @@ pub fn draw(hwnd: HWND) {
         surface.raster(pixels, area.right, area.bottom);
         // GDI may reset alpha when painting native glyphs. Preserve Rune's
         // coverage instead of making a transparent hole in the middle of a glyph.
-        let alpha: Vec<_> = pixels.iter().map(|p| (p >> 24) as u8).collect();
+        let mut alpha: Vec<_> = pixels.iter().map(|p| (p >> 24) as u8).collect();
         let _ = SetViewportOrgEx(mem, 0, pad, None);
         for layer in ink {
             match layer {
@@ -1013,31 +1095,26 @@ pub fn draw(hwnd: HWND) {
                         start_logo(mem, x, h, 0., -1., hover)
                     }
                 }
-                Foreground::Icon(icon, x, y, side, false) => draw_icon(mem, icon, x, y, side),
-                Foreground::Icon(icon, x, y, side, true) => {
-                    // Blend only the moving icon with the already painted background.
-                    let stride = area.right as usize;
-                    let x = x.clamp(0, (area.right - side).max(0));
-                    if side > area.right {
+                Foreground::Icon(icon, x, y, side, moving) => {
+                    if side <= 0 || x < 0 || x + side > area.right {
                         continue;
                     }
-                    let rows = (y + pad).max(0)..(y + pad + side).min(area.bottom);
+                    let Some(image) = smooth_icon(icon, side) else {
+                        draw_icon(mem, icon, x, y, side);
+                        continue;
+                    };
                     let _ = GdiFlush();
                     let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), len);
-                    let mut background = Vec::with_capacity((side * side) as usize);
-                    for row in rows.clone() {
-                        let start = row as usize * stride + x as usize;
-                        background.extend_from_slice(&pixels[start..start + side as usize]);
-                    }
-                    draw_icon(mem, icon, x, y, side);
-                    let _ = GdiFlush();
-                    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), len);
-                    for (row, saved) in rows.zip(background.chunks(side as usize)) {
-                        let start = row as usize * stride + x as usize;
-                        for (pixel, &base) in
-                            pixels[start..start + side as usize].iter_mut().zip(saved)
-                        {
-                            *pixel = blend(base, *pixel, 0.75);
+                    for (dy, line) in image.chunks_exact(side as usize).enumerate() {
+                        let row = y + pad + dy as i32;
+                        if !(0..area.bottom).contains(&row) {
+                            continue;
+                        }
+                        let start = (row * area.right + x) as usize;
+                        for (i, &source) in line.iter().enumerate() {
+                            let index = start + i;
+                            (pixels[index], alpha[index]) =
+                                composite_icon(pixels[index], alpha[index], source, moving);
                         }
                     }
                 }
